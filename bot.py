@@ -13,18 +13,22 @@ from firebase_admin import credentials, firestore
 load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-FIREBASE_KEY_PATH = os.getenv("FIREBASE_KEY_PATH")  # ✅ بدل FIREBASE_KEY_JSON
+FIREBASE_KEY_JSON = os.getenv("FIREBASE_KEY_JSON")
 POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "10"))
 
 if not BOT_TOKEN:
-    raise ValueError("❌ BOT_TOKEN غير موجود في Environment Variables")
-if not FIREBASE_KEY_PATH:
-    raise ValueError("❌ FIREBASE_KEY_PATH غير موجود في Environment Variables")
+    raise ValueError("❌ BOT_TOKEN غير موجود في متغيرات البيئة")
+if not FIREBASE_KEY_JSON:
+    raise ValueError("❌ FIREBASE_KEY_JSON غير موجود في متغيرات البيئة")
 
 # -------------------- تهيئة Firebase --------------------
 if not firebase_admin._apps:
-    cred = credentials.Certificate(FIREBASE_KEY_PATH)
-    firebase_admin.initialize_app(cred)
+    try:
+        service_account_info = json.loads(FIREBASE_KEY_JSON)
+        cred = credentials.Certificate(service_account_info)
+        firebase_admin.initialize_app(cred)
+    except Exception as e:
+        raise ValueError(f"❌ خطأ في قراءة FIREBASE_KEY_JSON: {e}")
 
 db = firestore.client()
 
@@ -58,10 +62,10 @@ async def load_persistent_state():
         for d in docs:
             notified_results.add(d.id)
 
-        logger.info("Loaded %d registered students and %d notifications.",
+        logger.info("✅ تم تحميل %d طالب و %d إشعار من Firestore.",
                     len(registered_students), len(notified_results))
     except Exception as e:
-        logger.exception("فشل تحميل الحالة من Firestore: %s", e)
+        logger.exception("⚠️ فشل تحميل الحالة من Firestore: %s", e)
 
 async def save_registered_student(national_id: str, user_id: int):
     registered_students[national_id] = user_id
@@ -71,7 +75,7 @@ async def save_registered_student(national_id: str, user_id: int):
             "registered_at": firestore.SERVER_TIMESTAMP
         }))
     except Exception:
-        logger.exception("فشل في حفظ registered_students إلى Firestore")
+        logger.exception("⚠️ فشل حفظ registered_students في Firestore")
 
 async def mark_notified(national_id: str, user_id: int):
     notified_results.add(national_id)
@@ -81,14 +85,14 @@ async def mark_notified(national_id: str, user_id: int):
             "sent_at": firestore.SERVER_TIMESTAMP
         }))
     except Exception:
-        logger.exception("فشل في حفظ notification إلى Firestore")
+        logger.exception("⚠️ فشل حفظ notification في Firestore")
 
 async def get_student_by_national_id(national_id: str):
     try:
         doc = await _run_blocking(lambda: db.collection("students").document(national_id).get())
         return doc.to_dict() if doc.exists else None
     except Exception:
-        logger.exception("فشل في جلب بيانات الطالب من Firestore بالرقم القومي")
+        logger.exception("⚠️ فشل في جلب بيانات الطالب بالرقم القومي")
         return None
 
 async def get_student_by_seat_number(seat_number: str):
@@ -98,7 +102,7 @@ async def get_student_by_seat_number(seat_number: str):
             return d.to_dict(), d.id
         return None, None
     except Exception:
-        logger.exception("فشل في جلب بيانات الطالب من Firestore برقم الجلوس")
+        logger.exception("⚠️ فشل في جلب بيانات الطالب برقم الجلوس")
         return None, None
 
 async def get_result_from_db(national_id: str):
@@ -106,41 +110,31 @@ async def get_result_from_db(national_id: str):
         doc = await _run_blocking(lambda: db.collection("results").document(national_id).get())
         return doc.to_dict() if doc.exists else None
     except Exception:
-        logger.exception("فشل في جلب النتيجة من Firestore")
+        logger.exception("⚠️ فشل في جلب النتيجة من Firestore")
         return None
 
 # -------------------- دوال البوت --------------------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "👋 أهلاً! أرسل رقمك القومي (14 رقم) أو رقم الجلوس لتسجيله واستلام نتيجتك تلقائيًا."
-    )
+    await update.message.reply_text("👋 أهلاً! أرسل رقمك القومي أو رقم الجلوس لتسجيله واستلام نتيجتك تلقائيًا.")
 
 async def send_result_message(user_id: int, result: dict, bot):
     try:
         msg = [
             "🎓 نتيجتك:",
+            f"الاسم: {result.get('name', '')}",
             f"الرقم القومي: {result.get('nationalID', '')}",
             f"رقم الجلوس: {result.get('seatNumber', '')}",
-            f"الاسم: {result.get('name', '')}",
-            f"المرحلة: {result.get('stage', '')}",
-            f"الصف: {result.get('gradeLevel', '')}",
-            f"الإدارة: {result.get('educationDept', '')}",
             f"المدرسة: {result.get('schoolName', '')}",
-            f"ملاحظات: {result.get('notes', '')}",
             "",
-            "📌 المواد الأساسية:"
+            "📘 المواد:"
         ]
         for subj in result.get("mainSubjects", []) or []:
-            msg.append(f"{subj.get('name','')}: {subj.get('score','')} / {subj.get('outOf','')}")
-        msg.append("\n📌 المواد الإضافية:")
-        for subj in result.get("additionalSubjects", []) or []:
-            msg.append(f"{subj.get('name','')}: {subj.get('score','')} / {subj.get('outOf','')}")
-        msg.append(f"\nالمجموع: {result.get('totalScore','')} / {result.get('totalOutOf','')}")
-        msg.append(f"النسبة: {result.get('percentage','')}%")
+            msg.append(f"{subj.get('name')}: {subj.get('score')} / {subj.get('outOf')}")
+        msg.append(f"\n📊 المجموع: {result.get('totalScore')} / {result.get('totalOutOf')} ({result.get('percentage')}%)")
 
         await bot.send_message(chat_id=user_id, text="\n".join(msg))
     except Exception:
-        logger.exception("فشل في إرسال رسالة النتيجة إلى user_id=%s", user_id)
+        logger.exception("⚠️ فشل في إرسال النتيجة")
 
 async def handle_student_identifier(update: Update, context: ContextTypes.DEFAULT_TYPE):
     identifier = update.message.text.strip()
@@ -161,30 +155,17 @@ async def handle_student_identifier(update: Update, context: ContextTypes.DEFAUL
         return
 
     await save_registered_student(national_id, user_id)
-
     result = await get_result_from_db(national_id)
     if result and national_id not in notified_results:
         await send_result_message(user_id, result, context.bot)
         await mark_notified(national_id, user_id)
         return
 
-    msg = (
-        f"✅ تم تسجيلك بنجاح!\n"
-        f"الاسم: {student.get('name','')}\n"
-        f"المدرسة: {student.get('school','')}\n"
-        f"الإدارة: {student.get('admin','')}\n"
-        f"المحافظة: {student.get('governorate','')}\n"
-    )
-    if identifier.isdigit() and len(identifier) == 14:
-        msg += f"الرقم القومي: {national_id}\n"
-    else:
-        msg += f"رقم الجلوس: {student.get('seatNumber','')}\n"
+    await update.message.reply_text("✅ تم تسجيلك بنجاح! سيتم إخطارك عند صدور النتيجة.")
 
-    await update.message.reply_text(msg)
-
-# -------------------- مهمة background لفحص النتائج --------------------
+# -------------------- background task --------------------
 async def check_results_task(app: Application):
-    logger.info("بدء مهمة فحص النتائج كل %s ثانية", POLL_INTERVAL)
+    logger.info("بدء فحص النتائج كل %s ثانية", POLL_INTERVAL)
     while True:
         try:
             docs = await _run_blocking(lambda: list(db.collection("results").stream()))
@@ -195,9 +176,9 @@ async def check_results_task(app: Application):
                     user_id = registered_students[national_id]
                     await send_result_message(user_id, result, app.bot)
                     await mark_notified(national_id, user_id)
-                    logger.info("📤 تم إرسال النتيجة للطالب %s (background)", national_id)
+                    logger.info("📤 تم إرسال النتيجة للطالب %s", national_id)
         except Exception:
-            logger.exception("خطأ في مهمة فحص النتائج الخلفية")
+            logger.exception("⚠️ خطأ في مهمة فحص النتائج الخلفية")
         await asyncio.sleep(POLL_INTERVAL)
 
 # -------------------- post_init --------------------
