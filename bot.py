@@ -1,4 +1,4 @@
-﻿import os
+import os
 import json
 import asyncio
 import logging
@@ -13,18 +13,17 @@ from firebase_admin import credentials, firestore
 load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-FIREBASE_KEY_JSON = os.getenv("FIREBASE_KEY_JSON")
+FIREBASE_KEY_PATH = os.getenv("FIREBASE_KEY_PATH")  # ✅ بدل FIREBASE_KEY_JSON
 POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "10"))
 
 if not BOT_TOKEN:
-    raise ValueError("❌ BOT_TOKEN غير موجود في ملف .env")
-if not FIREBASE_KEY_JSON:
-    raise ValueError("❌ FIREBASE_KEY_JSON غير موجود في ملف .env")
+    raise ValueError("❌ BOT_TOKEN غير موجود في Environment Variables")
+if not FIREBASE_KEY_PATH:
+    raise ValueError("❌ FIREBASE_KEY_PATH غير موجود في Environment Variables")
 
 # -------------------- تهيئة Firebase --------------------
 if not firebase_admin._apps:
-    service_account_info = json.loads(FIREBASE_KEY_JSON)
-    cred = credentials.Certificate(service_account_info)
+    cred = credentials.Certificate(FIREBASE_KEY_PATH)
     firebase_admin.initialize_app(cred)
 
 db = firestore.client()
@@ -37,8 +36,8 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # -------------------- حالة في الذاكرة --------------------
-registered_students: dict[str, int] = {}  # national_id -> telegram_user_id
-notified_results: set[str] = set()        # national_id التي تم إرسال نتيجتها
+registered_students: dict[str, int] = {}
+notified_results: set[str] = set()
 
 # -------------------- دوال Firestore (async-safe) --------------------
 async def _run_blocking(func, *args, **kwargs):
@@ -139,8 +138,7 @@ async def send_result_message(user_id: int, result: dict, bot):
         msg.append(f"\nالمجموع: {result.get('totalScore','')} / {result.get('totalOutOf','')}")
         msg.append(f"النسبة: {result.get('percentage','')}%")
 
-        text = "\n".join(msg)
-        await bot.send_message(chat_id=user_id, text=text)
+        await bot.send_message(chat_id=user_id, text="\n".join(msg))
     except Exception:
         logger.exception("فشل في إرسال رسالة النتيجة إلى user_id=%s", user_id)
 
@@ -151,12 +149,10 @@ async def handle_student_identifier(update: Update, context: ContextTypes.DEFAUL
     student = None
     national_id = None
 
-    # ✅ لو دخل 14 رقم = رقم قومي
     if identifier.isdigit() and len(identifier) == 14:
         student = await get_student_by_national_id(identifier)
         national_id = identifier if student else None
 
-    # ✅ لو مش رقم قومي -> ابحث بالـ seatNumber
     if not student:
         student, national_id = await get_student_by_seat_number(identifier)
 
@@ -164,35 +160,25 @@ async def handle_student_identifier(update: Update, context: ContextTypes.DEFAUL
         await update.message.reply_text("⚠️ لم يتم العثور على الطالب. تأكد من الرقم القومي أو رقم الجلوس.")
         return
 
-    # سجل الطالب
     await save_registered_student(national_id, user_id)
 
-    # لو فيه نتيجة ابعتها
     result = await get_result_from_db(national_id)
     if result and national_id not in notified_results:
         await send_result_message(user_id, result, context.bot)
         await mark_notified(national_id, user_id)
         return
 
-    # ✅ الرسالة بتتغير حسب إدخال المستخدم
+    msg = (
+        f"✅ تم تسجيلك بنجاح!\n"
+        f"الاسم: {student.get('name','')}\n"
+        f"المدرسة: {student.get('school','')}\n"
+        f"الإدارة: {student.get('admin','')}\n"
+        f"المحافظة: {student.get('governorate','')}\n"
+    )
     if identifier.isdigit() and len(identifier) == 14:
-        msg = (
-            "✅ تم تسجيلك بنجاح!\n"
-            f"الاسم: {student.get('name','')}\n"
-            f"المدرسة: {student.get('school','')}\n"
-            f"الإدارة: {student.get('admin','')}\n"
-            f"المحافظة: {student.get('governorate','')}\n"
-            f"الرقم القومي: {national_id}\n"
-        )
+        msg += f"الرقم القومي: {national_id}\n"
     else:
-        msg = (
-            "✅ تم تسجيلك بنجاح!\n"
-            f"الاسم: {student.get('name','')}\n"
-            f"المدرسة: {student.get('school','')}\n"
-            f"الإدارة: {student.get('admin','')}\n"
-            f"المحافظة: {student.get('governorate','')}\n"
-            f"رقم الجلوس: {student.get('seatNumber','')}\n"
-        )
+        msg += f"رقم الجلوس: {student.get('seatNumber','')}\n"
 
     await update.message.reply_text(msg)
 
