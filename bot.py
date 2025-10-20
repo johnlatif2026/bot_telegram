@@ -1,115 +1,229 @@
-﻿import json
+﻿import os
+import json
 import asyncio
+import logging
+from functools import partial
+from dotenv import load_dotenv
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
-import logging
+import firebase_admin
+from firebase_admin import credentials, firestore
 
-logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
+# -------------------- إعداد البيئة --------------------
+load_dotenv()
 
-# تحميل بيانات الطلاب
-with open('data.json', 'r', encoding='utf-8-sig') as f:
-    students_data = json.load(f)
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+FIREBASE_KEY_JSON = os.getenv("FIREBASE_KEY_JSON")
+POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "10"))
 
-registered_students = {}
-sent_results = set()
+if not BOT_TOKEN:
+    raise ValueError("❌ BOT_TOKEN غير موجود في ملف .env")
+if not FIREBASE_KEY_JSON:
+    raise ValueError("❌ FIREBASE_KEY_JSON غير موجود في ملف .env")
 
-# تحميل نتائج موجودة مسبقًا
-try:
-    with open('result.json', 'r', encoding='utf-8-sig') as f:
-        results = json.load(f)
-except FileNotFoundError:
-    results = {}
+# -------------------- تهيئة Firebase --------------------
+if not firebase_admin._apps:
+    service_account_info = json.loads(FIREBASE_KEY_JSON)
+    cred = credentials.Certificate(service_account_info)
+    firebase_admin.initialize_app(cred)
 
-# رسالة الترحيب
+db = firestore.client()
+
+# -------------------- إعداد Logging --------------------
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO
+)
+logger = logging.getLogger(__name__)
+
+# -------------------- حالة في الذاكرة --------------------
+registered_students: dict[str, int] = {}  # national_id -> telegram_user_id
+notified_results: set[str] = set()        # national_id التي تم إرسال نتيجتها
+
+# -------------------- دوال Firestore (async-safe) --------------------
+async def _run_blocking(func, *args, **kwargs):
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, partial(func, *args, **kwargs))
+
+async def load_persistent_state():
+    global registered_students, notified_results
+    try:
+        docs = await _run_blocking(lambda: list(db.collection("registered_students").stream()))
+        for d in docs:
+            data = d.to_dict() or {}
+            uid = data.get("user_id")
+            if uid:
+                registered_students[d.id] = uid
+
+        docs = await _run_blocking(lambda: list(db.collection("notifications").stream()))
+        for d in docs:
+            notified_results.add(d.id)
+
+        logger.info("Loaded %d registered students and %d notifications.",
+                    len(registered_students), len(notified_results))
+    except Exception as e:
+        logger.exception("فشل تحميل الحالة من Firestore: %s", e)
+
+async def save_registered_student(national_id: str, user_id: int):
+    registered_students[national_id] = user_id
+    try:
+        await _run_blocking(lambda: db.collection("registered_students").document(national_id).set({
+            "user_id": user_id,
+            "registered_at": firestore.SERVER_TIMESTAMP
+        }))
+    except Exception:
+        logger.exception("فشل في حفظ registered_students إلى Firestore")
+
+async def mark_notified(national_id: str, user_id: int):
+    notified_results.add(national_id)
+    try:
+        await _run_blocking(lambda: db.collection("notifications").document(national_id).set({
+            "user_id": user_id,
+            "sent_at": firestore.SERVER_TIMESTAMP
+        }))
+    except Exception:
+        logger.exception("فشل في حفظ notification إلى Firestore")
+
+async def get_student_by_national_id(national_id: str):
+    try:
+        doc = await _run_blocking(lambda: db.collection("students").document(national_id).get())
+        return doc.to_dict() if doc.exists else None
+    except Exception:
+        logger.exception("فشل في جلب بيانات الطالب من Firestore بالرقم القومي")
+        return None
+
+async def get_student_by_seat_number(seat_number: str):
+    try:
+        docs = await _run_blocking(lambda: db.collection("students").where("seatNumber", "==", seat_number).stream())
+        for d in docs:
+            return d.to_dict(), d.id
+        return None, None
+    except Exception:
+        logger.exception("فشل في جلب بيانات الطالب من Firestore برقم الجلوس")
+        return None, None
+
+async def get_result_from_db(national_id: str):
+    try:
+        doc = await _run_blocking(lambda: db.collection("results").document(national_id).get())
+        return doc.to_dict() if doc.exists else None
+    except Exception:
+        logger.exception("فشل في جلب النتيجة من Firestore")
+        return None
+
+# -------------------- دوال البوت --------------------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        '👋 أهلاً بك! أرسل رقم جلوسك لتخزين بياناتك واستلام نتيجتك تلقائيًا.'
+        "👋 أهلاً! أرسل رقمك القومي (14 رقم) أو رقم الجلوس لتسجيله واستلام نتيجتك تلقائيًا."
     )
 
-# دالة لإرسال نتيجة مفصلة
-async def send_result_message(user_id, result, bot):
-    msg = f"""🎓 نتيجتك:
+async def send_result_message(user_id: int, result: dict, bot):
+    try:
+        msg = [
+            "🎓 نتيجتك:",
+            f"الرقم القومي: {result.get('nationalID', '')}",
+            f"رقم الجلوس: {result.get('seatNumber', '')}",
+            f"الاسم: {result.get('name', '')}",
+            f"المرحلة: {result.get('stage', '')}",
+            f"الصف: {result.get('gradeLevel', '')}",
+            f"الإدارة: {result.get('educationDept', '')}",
+            f"المدرسة: {result.get('schoolName', '')}",
+            f"ملاحظات: {result.get('notes', '')}",
+            "",
+            "📌 المواد الأساسية:"
+        ]
+        for subj in result.get("mainSubjects", []) or []:
+            msg.append(f"{subj.get('name','')}: {subj.get('score','')} / {subj.get('outOf','')}")
+        msg.append("\n📌 المواد الإضافية:")
+        for subj in result.get("additionalSubjects", []) or []:
+            msg.append(f"{subj.get('name','')}: {subj.get('score','')} / {subj.get('outOf','')}")
+        msg.append(f"\nالمجموع: {result.get('totalScore','')} / {result.get('totalOutOf','')}")
+        msg.append(f"النسبة: {result.get('percentage','')}%")
 
-رقم الجلوس: {result['seatNumber']}
-الاسم: {result['name']}
-المرحلة: {result['stage']}
-الصف: {result['gradeLevel']}
-الإدارة: {result['educationDept']}
-المدرسة: {result['schoolName']}
-ملاحظات: {result['notes']}
+        text = "\n".join(msg)
+        await bot.send_message(chat_id=user_id, text=text)
+    except Exception:
+        logger.exception("فشل في إرسال رسالة النتيجة إلى user_id=%s", user_id)
 
-📌 المواد الأساسية:
-"""
-    for subj in result['mainSubjects']:
-        msg += f"{subj['name']}: {subj['score']} / {subj['outOf']}\n"
-
-    msg += "\n📌 المواد الإضافية:\n"
-    for subj in result['additionalSubjects']:
-        msg += f"{subj['name']}: {subj['score']} / {subj['outOf']}\n"
-
-    msg += f"\nالمجموع: {result['totalScore']} / {result['totalOutOf']}\n"
-    msg += f"النسبة: {result['percentage']}%"
-    await bot.send_message(chat_id=user_id, text=msg)
-
-# حفظ رقم الجلوس والبيانات
-async def save_seat(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    seat_number = update.message.text.strip()
+async def handle_student_identifier(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    identifier = update.message.text.strip()
     user_id = update.message.from_user.id
 
-    if seat_number not in students_data:
-        await update.message.reply_text("❌ رقم الجلوس غير موجود.")
+    student = None
+    national_id = None
+
+    # ✅ لو دخل 14 رقم = رقم قومي
+    if identifier.isdigit() and len(identifier) == 14:
+        student = await get_student_by_national_id(identifier)
+        national_id = identifier if student else None
+
+    # ✅ لو مش رقم قومي -> ابحث بالـ seatNumber
+    if not student:
+        student, national_id = await get_student_by_seat_number(identifier)
+
+    if not student or not national_id:
+        await update.message.reply_text("⚠️ لم يتم العثور على الطالب. تأكد من الرقم القومي أو رقم الجلوس.")
         return
 
-    student = students_data[seat_number]
-    registered_students[seat_number] = user_id
+    # سجل الطالب
+    await save_registered_student(national_id, user_id)
 
-    msg = f"""✅ تم بنجاح تخزين رقم الجلوس الخاص بك وهو: {seat_number}
+    # لو فيه نتيجة ابعتها
+    result = await get_result_from_db(national_id)
+    if result and national_id not in notified_results:
+        await send_result_message(user_id, result, context.bot)
+        await mark_notified(national_id, user_id)
+        return
 
-بياناتك هي:
-الاسم: {student["name"]}
-المدرسة: {student["school"]}
-الإدارة: {student["admin"]}
-المحافظة: {student["governorate"]}
-رقم الجلوس: {seat_number}
-"""
+    # ✅ الرسالة بتتغير حسب إدخال المستخدم
+    if identifier.isdigit() and len(identifier) == 14:
+        msg = (
+            "✅ تم تسجيلك بنجاح!\n"
+            f"الاسم: {student.get('name','')}\n"
+            f"المدرسة: {student.get('school','')}\n"
+            f"الإدارة: {student.get('admin','')}\n"
+            f"المحافظة: {student.get('governorate','')}\n"
+            f"الرقم القومي: {national_id}\n"
+        )
+    else:
+        msg = (
+            "✅ تم تسجيلك بنجاح!\n"
+            f"الاسم: {student.get('name','')}\n"
+            f"المدرسة: {student.get('school','')}\n"
+            f"الإدارة: {student.get('admin','')}\n"
+            f"المحافظة: {student.get('governorate','')}\n"
+            f"رقم الجلوس: {student.get('seatNumber','')}\n"
+        )
+
     await update.message.reply_text(msg)
 
-    # إرسال النتيجة إذا كانت موجودة بالفعل
-    if seat_number in results and seat_number not in sent_results:
-        await send_result_message(user_id, results[seat_number], context.bot)
-        sent_results.add(seat_number)
-        logging.info(f"تم إرسال النتيجة للطالب رقم الجلوس {seat_number} بعد التسجيل المتأخر")
-
-# مراقبة result.json وإرسال النتائج الجديدة
-async def monitor_results(app: Application):
-    global results
+# -------------------- مهمة background لفحص النتائج --------------------
+async def check_results_task(app: Application):
+    logger.info("بدء مهمة فحص النتائج كل %s ثانية", POLL_INTERVAL)
     while True:
         try:
-            with open('result.json', 'r', encoding='utf-8-sig') as f:
-                current_results = json.load(f)
-        except FileNotFoundError:
-            current_results = {}
+            docs = await _run_blocking(lambda: list(db.collection("results").stream()))
+            for d in docs:
+                national_id = d.id
+                if national_id in registered_students and national_id not in notified_results:
+                    result = d.to_dict()
+                    user_id = registered_students[national_id]
+                    await send_result_message(user_id, result, app.bot)
+                    await mark_notified(national_id, user_id)
+                    logger.info("📤 تم إرسال النتيجة للطالب %s (background)", national_id)
+        except Exception:
+            logger.exception("خطأ في مهمة فحص النتائج الخلفية")
+        await asyncio.sleep(POLL_INTERVAL)
 
-        for seat_number, result in current_results.items():
-            if seat_number in registered_students and seat_number not in sent_results:
-                user_id = registered_students[seat_number]
-                await send_result_message(user_id, result, app.bot)
-                sent_results.add(seat_number)
-                logging.info(f"تم إرسال النتيجة للطالب رقم الجلوس {seat_number}")
-
-        results = current_results
-        await asyncio.sleep(2)
-
-# دالة post_init لتشغيل المراقب بعد بدء التطبيق
+# -------------------- post_init --------------------
 async def post_init(app: Application):
-    asyncio.create_task(monitor_results(app))
+    await load_persistent_state()
+    app.create_task(check_results_task(app))
 
+# -------------------- main --------------------
 def main():
-    app = Application.builder().token("8377255550:AAH8Q1Kp-V7ic0obBHYdQ9beIHoh_1iS_PQ").post_init(post_init).build()
-    app.add_handler(CommandHandler('start', start))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, save_seat))
-
-    # تشغيل البوت (يدير event loop داخليًا)
+    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_student_identifier))
     app.run_polling()
 
 if __name__ == "__main__":
